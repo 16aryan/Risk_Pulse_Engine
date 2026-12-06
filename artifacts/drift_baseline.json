@@ -1,0 +1,26 @@
+{
+  "cv_mean_rmse": 0.005834,
+  "cv_mean_mae": 0.004283,
+  "feature_stats": {
+    "rolling_volatility_24h": {
+      "mean": 0.024058,
+      "std": 0.016867
+    },
+    "momentum_rsi_14": {
+      "mean": 51.97765,
+      "std": 14.023531
+    },
+    "volume_zscore": {
+      "mean": -0.035145,
+      "std": 1.212516
+    },
+    "extreme_gust_or_infra_flag": {
+      "mean": 0.076,
+      "std": 0.265042
+    },
+    "extreme_precip_or_supply_flag": {
+      "mean": 0.07,
+      "std": 0.25519
+    }
+  }
+}
