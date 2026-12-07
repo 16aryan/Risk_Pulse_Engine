@@ -1,7 +1,8 @@
+import os
 import httpx
 import streamlit as st
 
-DEFAULT_API_URL = "http://127.0.0.1:8000"
+DEFAULT_API_URL = os.getenv("RISK_PULSE_API_URL", "http://127.0.0.1:8000")
 
 PRESETS = {
     "Custom": None,
@@ -34,11 +35,40 @@ PRESETS = {
     },
 }
 
+DEFAULT_INPUTS = {
+    "asset_symbol": "BTC-USD",
+    "close_lag_1": 94250.50,
+    "rolling_volatility_24h": 0.034,
+    "momentum_rsi_14": 61.2,
+    "volume_zscore": 1.45,
+    "extreme_gust_or_infra_flag": False,
+    "extreme_precip_or_supply_flag": False,
+}
+
 REGIME_STYLES = {
     "LOW": ("#0f5132", "#d1e7dd", "Normal volatility, no active shock flags."),
     "ELEVATED": ("#664d03", "#fff3cd", "Elevated volatility or single shock flag active."),
     "CRITICAL": ("#842029", "#f8d7da", "Dual shock flags or single shock with high volatility (> 0.04)."),
 }
+
+
+def init_input_state() -> None:
+    """Initialize form widget keys in session_state once."""
+    for key, val in DEFAULT_INPUTS.items():
+        if key not in st.session_state:
+            st.session_state[key] = val
+    if "last_preset" not in st.session_state:
+        st.session_state["last_preset"] = "Custom"
+
+
+def apply_preset_if_changed(preset_name: str) -> None:
+    """Overwrite widget session_state values when the user selects a new preset."""
+    if preset_name != st.session_state["last_preset"]:
+        st.session_state["last_preset"] = preset_name
+        chosen = PRESETS[preset_name]
+        if chosen is not None:
+            for key, val in chosen.items():
+                st.session_state[key] = val
 
 
 def fetch_api_status(api_url: str) -> tuple[dict | None, dict | None, str | None]:
@@ -83,6 +113,8 @@ def render_regime_banner(regime: str) -> None:
 
 def main() -> None:
     st.set_page_config(page_title="RiskPulse Engine", page_icon="⚡", layout="wide")
+    init_input_state()
+
     st.title("RiskPulse Engine")
     st.caption("Short-term price forecasting fused with binary shock regime detection and feature drift monitoring.")
 
@@ -93,7 +125,7 @@ def main() -> None:
 
         if err:
             st.error(f"API unreachable at `{api_url}`")
-            st.caption("Start it with: `.venv/bin/uvicorn api.main:app --reload`")
+            st.caption("Start it with: `uvicorn api.main:app --reload`")
         else:
             st.success(f"Connected ({health.get('model_version', 'unknown')})")
             st.write(f"**Model loaded:** `{health.get('model_loaded')}`")
@@ -106,62 +138,52 @@ def main() -> None:
         st.divider()
         st.header("Scenario Presets")
         preset_name = st.selectbox("Load test scenario", list(PRESETS.keys()))
-
-    preset = PRESETS[preset_name]
-    defaults = preset or {
-        "asset_symbol": "BTC-USD",
-        "close_lag_1": 94250.50,
-        "rolling_volatility_24h": 0.034,
-        "momentum_rsi_14": 61.2,
-        "volume_zscore": 1.45,
-        "extreme_gust_or_infra_flag": False,
-        "extreme_precip_or_supply_flag": False,
-    }
+        apply_preset_if_changed(preset_name)
 
     col_form, col_results = st.columns([1, 1.2], gap="large")
 
     with col_form:
         st.subheader("Market & Shock Inputs")
         with st.form("risk_input_form"):
-            asset_symbol = st.text_input("Asset Symbol", value=defaults["asset_symbol"])
+            asset_symbol = st.text_input("Asset Symbol", key="asset_symbol")
             close_lag_1 = st.number_input(
                 "Previous Close (`close_lag_1`)",
                 min_value=0.01,
-                value=float(defaults["close_lag_1"]),
                 step=100.0,
                 format="%.2f",
+                key="close_lag_1",
             )
             rolling_volatility_24h = st.slider(
                 "24h Rolling Volatility (`rolling_volatility_24h`)",
                 min_value=0.0,
                 max_value=0.20,
-                value=float(defaults["rolling_volatility_24h"]),
                 step=0.001,
                 format="%.3f",
+                key="rolling_volatility_24h",
             )
             momentum_rsi_14 = st.slider(
                 "14-Period RSI (`momentum_rsi_14`)",
                 min_value=0.0,
                 max_value=100.0,
-                value=float(defaults["momentum_rsi_14"]),
                 step=0.5,
+                key="momentum_rsi_14",
             )
             volume_zscore = st.slider(
                 "Volume Z-Score (`volume_zscore`)",
                 min_value=-5.0,
                 max_value=8.0,
-                value=float(defaults["volume_zscore"]),
                 step=0.05,
+                key="volume_zscore",
             )
 
             st.markdown("**WHI-Style Binary Shock Flags**")
             infra_flag = st.checkbox(
                 "Infrastructure / Gust Shock (`extreme_gust_or_infra_flag`)",
-                value=bool(defaults["extreme_gust_or_infra_flag"]),
+                key="extreme_gust_or_infra_flag",
             )
             supply_flag = st.checkbox(
                 "Supply / Precipitation Shock (`extreme_precip_or_supply_flag`)",
-                value=bool(defaults["extreme_precip_or_supply_flag"]),
+                key="extreme_precip_or_supply_flag",
             )
 
             submitted = st.form_submit_button("Run Prediction & Drift Check", type="primary", use_container_width=True)
@@ -178,47 +200,45 @@ def main() -> None:
 
     with col_results:
         st.subheader("Live Risk & Drift Output")
-        if submitted or preset is not None:
+        if submitted or preset_name != "Custom":
             try:
                 prediction, drift = score_and_check_drift(api_url, payload)
+                render_regime_banner(prediction["risk_regime"])
+
+                m1, m2, m3 = st.columns(3)
+                m1.metric(
+                    label=f"Predicted Price ({prediction['asset_symbol']})",
+                    value=f"${prediction['predicted_next_price']:,.2f}",
+                    delta=f"{prediction['expected_return_pct']:+.4f}%",
+                )
+                m2.metric(
+                    label="Active Shock Flags",
+                    value=len(prediction["active_shock_flags"]),
+                )
+                m3.metric(
+                    label="Inference Latency",
+                    value=f"{prediction['inference_latency_ms']} ms",
+                )
+
+                if prediction["active_shock_flags"]:
+                    st.warning("Active Shock Flags: " + ", ".join(prediction["active_shock_flags"]))
+                else:
+                    st.info("No active physical/macro shock flags.")
+
+                st.divider()
+                st.subheader("Feature Drift Monitor (`z > 3.0`)")
+                if drift["drift_detected"]:
+                    st.error("Feature drift detected against training baseline!")
+                    st.json(drift["anomalous_zscores"])
+                else:
+                    st.success("No feature drift detected (all monitored features within 3σ of training baseline).")
+
+                with st.expander("Raw API Responses"):
+                    st.json({"predict": prediction, "drift_check": drift})
             except httpx.HTTPError as exc:
                 st.error(f"Request failed: {exc}")
-                return
-
-            render_regime_banner(prediction["risk_regime"])
-
-            m1, m2, m3 = st.columns(3)
-            m1.metric(
-                label=f"Predicted Price ({prediction['asset_symbol']})",
-                value=f"${prediction['predicted_next_price']:,.2f}",
-                delta=f"{prediction['expected_return_pct']:+.4f}%",
-            )
-            m2.metric(
-                label="Active Shock Flags",
-                value=len(prediction["active_shock_flags"]),
-            )
-            m3.metric(
-                label="Inference Latency",
-                value=f"{prediction['inference_latency_ms']} ms",
-            )
-
-            if prediction["active_shock_flags"]:
-                st.warning("Active Shock Flags: " + ", ".join(prediction["active_shock_flags"]))
-            else:
-                st.info("No active physical/macro shock flags.")
-
-            st.divider()
-            st.subheader("Feature Drift Monitor (`z > 3.0`)")
-            if drift["drift_detected"]:
-                st.error("Feature drift detected against training baseline!")
-                st.json(drift["anomalous_zscores"])
-            else:
-                st.success("No feature drift detected (all monitored features within 3σ of training baseline).")
-
-            with st.expander("Raw API Responses"):
-                st.json({"predict": prediction, "drift_check": drift})
         else:
-            st.info("Adjust the inputs on the left and click **Run Prediction & Drift Check**.")
+            st.info("Select a scenario preset or adjust inputs on the left and click **Run Prediction & Drift Check**.")
 
 
 if __name__ == "__main__":

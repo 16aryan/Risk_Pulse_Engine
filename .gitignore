@@ -10,9 +10,11 @@ __pycache__/
 .coverage
 htmlcov/
 
-# OS & editor files
+# OS, agent & editor files
 .DS_Store
 .env
+.agents/
+.claude/
 
 # Optional: uncomment to exclude trained binary artifacts from Git
 # artifacts/*.joblib

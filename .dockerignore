@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.deepeval/
+.git/
+.gitignore
+.agents/
+.claude/
+.DS_Store
