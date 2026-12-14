@@ -1,26 +1,62 @@
 {
-  "cv_mean_rmse": 0.005834,
-  "cv_mean_mae": 0.004283,
+  "data_source": "real_api",
+  "num_rows": 6486,
+  "cv_mean_rmse": 0.006676,
+  "cv_mean_mae": 0.004271,
+  "fold_metrics": [
+    {
+      "fold": 1,
+      "val_rmse": 0.004622,
+      "val_mae": 0.00294
+    },
+    {
+      "fold": 2,
+      "val_rmse": 0.005007,
+      "val_mae": 0.003285
+    },
+    {
+      "fold": 3,
+      "val_rmse": 0.005482,
+      "val_mae": 0.00343
+    },
+    {
+      "fold": 4,
+      "val_rmse": 0.008404,
+      "val_mae": 0.005195
+    },
+    {
+      "fold": 5,
+      "val_rmse": 0.009864,
+      "val_mae": 0.006504
+    }
+  ],
+  "feature_importances": {
+    "rolling_volatility_24h": 0.4524,
+    "momentum_rsi_14": 0.2568,
+    "volume_zscore": 0.2909,
+    "extreme_gust_or_infra_flag": 0.0,
+    "extreme_precip_or_supply_flag": 0.0
+  },
   "feature_stats": {
     "rolling_volatility_24h": {
-      "mean": 0.024058,
-      "std": 0.016867
+      "mean": 0.005768,
+      "std": 0.003359
     },
     "momentum_rsi_14": {
-      "mean": 51.97765,
-      "std": 14.023531
+      "mean": 48.506388,
+      "std": 17.094086
     },
     "volume_zscore": {
-      "mean": -0.035145,
-      "std": 1.212516
+      "mean": 0.078406,
+      "std": 1.143631
     },
     "extreme_gust_or_infra_flag": {
-      "mean": 0.076,
-      "std": 0.265042
+      "mean": 0.069843,
+      "std": 0.254901
     },
     "extreme_precip_or_supply_flag": {
-      "mean": 0.07,
-      "std": 0.25519
+      "mean": 0.0,
+      "std": 0.0
     }
   }
 }

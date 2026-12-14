@@ -1,0 +1,28 @@
+import pandas as pd
+from data_engineering.fetch_real_data import compute_rsi
+from ml_pipeline.train import FEATURE_COLS, generate_training_data, load_training_data
+
+
+def test_compute_rsi_bounds():
+    prices = pd.Series([100.0 + i for i in range(40)])
+    rsi = compute_rsi(prices, window=14)
+    assert len(rsi) == 40
+    assert (rsi >= 0.0).all() and (rsi <= 100.0).all()
+    assert rsi.iloc[-1] > 70.0
+
+
+def test_generate_training_data_schema():
+    df = generate_training_data(n_rows=100, seed=7)
+    assert len(df) == 100
+    for col in FEATURE_COLS + ["target_return"]:
+        assert col in df.columns
+    assert set(df["extreme_gust_or_infra_flag"].unique()).issubset({0, 1})
+    assert set(df["extreme_precip_or_supply_flag"].unique()).issubset({0, 1})
+
+
+def test_load_training_data_fallback(tmp_path, monkeypatch):
+    missing_csv = tmp_path / "does_not_exist.csv"
+    monkeypatch.setattr("ml_pipeline.train.REAL_DATA_PATH", missing_csv)
+    df, source = load_training_data(n_rows=80, seed=1)
+    assert source == "synthetic"
+    assert len(df) == 80

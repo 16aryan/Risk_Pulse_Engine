@@ -144,8 +144,13 @@ def model_info():
         "model_version": "xgb-whi-v1.2",
         "model_loaded": bool(state["model_loaded"]),
         "features": state["features"],
+        "data_source": baseline.get("data_source"),
+        "num_rows": baseline.get("num_rows"),
         "cv_mean_rmse": baseline.get("cv_mean_rmse"),
         "cv_mean_mae": baseline.get("cv_mean_mae"),
+        "fold_metrics": baseline.get("fold_metrics", []),
+        "feature_importances": baseline.get("feature_importances", {}),
+        "feature_stats": baseline.get("feature_stats", {}),
     }
 
 

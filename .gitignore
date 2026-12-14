@@ -12,9 +12,13 @@ htmlcov/
 
 # OS, agent & editor files
 .DS_Store
+**/.DS_Store
 .env
 .agents/
 .claude/
+
+# Locally fetched datasets
+data/
 
 # Optional: uncomment to exclude trained binary artifacts from Git
 # artifacts/*.joblib
