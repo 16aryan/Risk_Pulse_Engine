@@ -35,9 +35,10 @@ RiskPulse Engine synthesizes components from three lines of work in [@16aryan](h
 flowchart LR
     A["Upstream Lineage<br/>AT3 Crypto XGBoost + AT2 WHI Flags"] --> B["ml_pipeline/train.py<br/>5-Fold TimeSeriesSplit"]
     B --> C["artifacts/xgb_risk_model.joblib<br/>artifacts/drift_baseline.json"]
-    C --> D["api/main.py (FastAPI)<br/>/predict, /batch-score, /drift-check, /model-info, /health"]
-    D --> E["dashboard/app.py<br/>Streamlit Risk & Drift UI"]
-    D --> F["tests/test_api.py<br/>PyTest Automated Verification"]
+    C --> D["api/main.py (FastAPI)<br/>/predict, /batch-score, /drift-check, /risk-brief, /history, /metrics"]
+    D --> E["dashboard/app.py<br/>4-Tab Streamlit Demo UI"]
+    D --> G["api/storage.py<br/>SQLite Audit Log"]
+    D --> F["tests/<br/>11 PyTest Checks"]
 ```
 
 ---
@@ -51,9 +52,9 @@ flowchart LR
   - `volume_zscore` (`float`)
   - `extreme_gust_or_infra_flag` (`0` or `1`)
   - `extreme_precip_or_supply_flag` (`0` or `1`)
-- Evaluates with **5-fold expanding-window `TimeSeriesSplit`** (zero future data leakage), then fits the final model on the full ordered dataset and exports:
+- Evaluates with **5-fold expanding-window `TimeSeriesSplit`** (zero future data leakage) against **Ridge** and **Zero-Return** baselines, computes **Directional Accuracy (`51.3%`)** and **90% conformal residual quantiles** (`q05: -0.010236`, `q95: +0.009114`), then fits the final model and exports:
   - `artifacts/xgb_risk_model.joblib`
-  - `artifacts/drift_baseline.json` (trained on **6,486 real hourly rows** across `BTC-USD`, `ETH-USD`, `SOL-USD`: `cv_mean_rmse: 0.006676`, `cv_mean_mae: 0.004271`, per-fold CV metrics, XGBoost feature importances, and per-feature `mean` / `std`).
+  - `artifacts/drift_baseline.json` (trained on **6,486 real hourly rows** across `BTC-USD`, `ETH-USD`, `SOL-USD`: `cv_mean_rmse: 0.006676` vs Ridge `0.006683`, `cv_mean_mae: 0.004271`, per-fold CV metrics, XGBoost feature importances, and per-feature `mean` / `std`).
 
 ### 2. Shock Regime Detection (`api/main.py`)
 Even when a point return forecast looks moderate, combining continuous volatility with discrete WHI-style shock flags escalates the risk state via `classify_risk_regime()`:
@@ -62,18 +63,21 @@ Even when a point return forecast looks moderate, combining continuous volatilit
 - **`LOW`**: No active shock flags and `rolling_volatility_24h <= 0.025`.
 
 ### 3. Production API, Drift Monitoring & Streamlit UI (`api/`, `dashboard/`)
-- **FastAPI (`api/main.py` & `api/schemas.py`)** validates payloads with Pydantic (`MarketFeatureInput`, `RiskPredictionResponse`, `HealthResponse`) and serves:
+- **FastAPI (`api/main.py`, `api/schemas.py`, `api/storage.py`)** validates payloads with Pydantic and serves:
   - `GET /` — redirects to interactive Swagger UI (`/docs`)
-  - `GET /health` — service status, `model_loaded`, `model_version` (`xgb-whi-v1.2`)
-  - `GET /model-info` — active feature list plus `cv_mean_rmse` and `cv_mean_mae` from `drift_baseline.json`
-  - `POST /predict` — predicted next price, expected return %, risk regime, active shock flags, and inference latency (`ms`)
+  - `GET /health` — service status, `model_loaded`, `model_version` (`xgb-whi-v1.3`)
+  - `GET /model-info` — active features, `TimeSeriesSplit` CV metrics, baseline comparison (`XGBoost` vs `Ridge` vs `Zero-Return`), directional accuracy, conformal quantiles, and drift baseline stats
+  - `POST /predict` — predicted next price, expected return %, **90% conformal price interval**, **per-prediction TreeSHAP contributions**, risk regime, active shock flags, inference latency (`ms`), and automatic SQLite audit logging
   - `POST /batch-score` — scores a list of `MarketFeatureInput` records (rejects empty lists with HTTP `400`)
   - `POST /drift-check` — computes $|x - \mu| / \sigma$ against `drift_baseline.json` for `rolling_volatility_24h`, `momentum_rsi_14`, and `volume_zscore`, flagging drift when any z-score exceeds `3.0`
+  - `POST /risk-brief` — executive risk memo combining prediction, 90% interval, top TreeSHAP driver, shock flags, and drift status (uses OpenAI if `OPENAI_API_KEY` is set, with deterministic template fallback offline)
+  - `GET /history` & `GET /metrics` — recent SQLite prediction audit trail and live serving metrics (total predictions, average latency, drift alert count, regime distribution)
   *(If `artifacts/xgb_risk_model.joblib` is missing at startup, `score_single_record()` gracefully falls back to a deterministic momentum/volatility formula.)*
-- **Streamlit Dashboard (`dashboard/app.py`)** provides a 3-tab interview-ready demo UI:
-  1. **Live Risk & Drift Scorer**: 1-click **Fetch Live Market & Weather Snapshot** (`BTC-USD`, `ETH-USD`, `SOL-USD`), scenario presets (`Normal Market (LOW)`, `Single Shock (ELEVATED)`, `Dual Shock + Drift (CRITICAL)`), risk regime banners, and a z-score drift bar chart.
+- **Streamlit Dashboard (`dashboard/app.py`)** provides a 4-tab interview-ready demo UI:
+  1. **Live Risk, SHAP & Drift**: 1-click **Fetch Live Market & Weather Snapshot** (`BTC-USD`, `ETH-USD`, `SOL-USD`), scenario presets, risk regime banners, 90% price interval, **TreeSHAP driver bar chart**, z-score drift chart, and **Generate AI Executive Risk Brief**.
   2. **Batch Portfolio Scoring**: Built-in multi-asset portfolio scoring or CSV upload via `POST /batch-score` with downloadable scored results.
-  3. **Model Diagnostics**: 5-fold `TimeSeriesSplit` CV chart, XGBoost feature importances, and drift baseline table from `GET /model-info`.
+  3. **Model & Benchmark Diagnostics**: XGBoost vs Ridge vs Zero-Return benchmark, directional accuracy, 5-fold `TimeSeriesSplit` CV chart, global feature importances, and drift baseline table from `GET /model-info`.
+  4. **Monitoring & Audit Log**: Live SQLite metrics, regime distribution chart, and recent prediction audit trail from `GET /metrics` and `GET /history`.
 
 ---
 
@@ -83,26 +87,28 @@ Even when a point return forecast looks moderate, combining continuous volatilit
 risk-pulse-engine/
 ├── .github/workflows/ci.yml     # GitHub Actions CI (train, pytest, docker compose config)
 ├── api/
-│   ├── main.py                  # FastAPI app, lifespan artifact loader, regime & drift endpoints
-│   └── schemas.py               # Pydantic request/response contracts
+│   ├── main.py                  # FastAPI app, TreeSHAP attribution, risk-brief & monitoring routes
+│   ├── schemas.py               # Pydantic request/response contracts
+│   └── storage.py               # SQLite prediction audit log & serving metrics
 ├── artifacts/
-│   ├── xgb_risk_model.joblib    # Serialized XGBRegressor + feature list
-│   └── drift_baseline.json      # CV metrics, feature importances & drift baseline
+│   ├── xgb_risk_model.joblib    # Serialized XGBRegressor, feature list & conformal quantiles
+│   └── drift_baseline.json      # CV benchmarks, feature importances & drift baseline
 ├── dashboard/
-│   └── app.py                   # 3-tab Streamlit interactive risk, batch & diagnostics demo UI
+│   └── app.py                   # 4-tab Streamlit risk, SHAP, batch, diagnostics & monitoring UI
 ├── data_engineering/
 │   └── fetch_real_data.py       # Multi-asset yfinance + Open-Meteo feature & live snapshot builder
 ├── ml_pipeline/
-│   └── train.py                 # Walk-forward TimeSeriesSplit training & drift baseline export
+│   └── train.py                 # Walk-forward TimeSeriesSplit training, benchmarks & intervals
 ├── tests/
-│   ├── test_api.py              # PyTest FastAPI endpoint, regime, and drift tests
-│   └── test_pipeline.py         # PyTest RSI, schema, and synthetic-fallback tests
+│   ├── test_api.py              # PyTest FastAPI endpoint, SHAP, interval, brief & audit tests
+│   └── test_pipeline.py         # PyTest RSI, schema, directional accuracy & fallback tests
 ├── .dockerignore
 ├── .gitignore
 ├── Dockerfile
 ├── demo.sh                      # One-command local Docker demo launcher
 ├── docker-compose.yml
 ├── pytest.ini                   # Sets pythonpath = . for direct pytest execution
+├── render.yaml                  # Render Docker web service deployment blueprint
 ├── requirements.txt             # Pinned direct Python dependencies
 └── README.md
 ```
@@ -142,7 +148,10 @@ pytest -v
 - FastAPI Swagger UI: `http://localhost:8000/docs`
 - Stop containers: `docker compose down`
 
-### 6. Or Run Locally Without Docker
+### 6. Deploy Live to Render (Optional)
+Connect this repository in Render as a **Blueprint** using [`render.yaml`](render.yaml) (Docker runtime, `/health` probe), and optionally set `OPENAI_API_KEY` for LLM-authored `/risk-brief` memos.
+
+### 7. Or Run Locally Without Docker
 ```zsh
 uvicorn api.main:app --reload
 ```

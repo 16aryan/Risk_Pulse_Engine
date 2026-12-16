@@ -107,12 +107,30 @@ def score_and_check_drift(api_url: str, payload: dict) -> tuple[dict, dict]:
         return pred_res.json(), drift_res.json()
 
 
+def fetch_risk_brief(api_url: str, payload: dict) -> dict:
+    """Request an executive risk brief from POST /risk-brief."""
+    with httpx.Client(base_url=api_url, timeout=10.0) as client:
+        res = client.post("/risk-brief", json=payload)
+        res.raise_for_status()
+        return res.json()
+
+
 def score_batch(api_url: str, payloads: List[dict]) -> List[dict]:
     """Send a list of MarketFeatureInput payloads to /batch-score."""
     with httpx.Client(base_url=api_url, timeout=10.0) as client:
         res = client.post("/batch-score", json=payloads)
         res.raise_for_status()
         return res.json()
+
+
+def fetch_monitoring_data(api_url: str) -> tuple[dict, list[dict]]:
+    """Fetch aggregated metrics and recent prediction audit logs."""
+    with httpx.Client(base_url=api_url, timeout=5.0) as client:
+        metrics_res = client.get("/metrics")
+        metrics_res.raise_for_status()
+        hist_res = client.get("/history", params={"limit": 50})
+        hist_res.raise_for_status()
+        return metrics_res.json(), hist_res.json().get("items", [])
 
 
 def render_regime_banner(regime: str) -> None:
@@ -145,6 +163,7 @@ def init_input_state() -> None:
         "inp_infra": bool(defaults["extreme_gust_or_infra_flag"]),
         "inp_supply": bool(defaults["extreme_precip_or_supply_flag"]),
         "live_timestamp": None,
+        "last_brief": None,
     }
     for key, val in state_defaults.items():
         if key not in st.session_state:
@@ -164,8 +183,8 @@ def apply_inputs_to_state(values: dict, timestamp: str | None = None) -> None:
 
 
 def render_live_scorer_tab(api_url: str, preset_name: str, model_info: dict | None) -> None:
-    """Render Tab 1: live single-asset prediction, shock flags, and feature drift monitor."""
-    col_form, col_results = st.columns([1, 1.2], gap="large")
+    """Render Tab 1: live single-asset prediction, TreeSHAP attribution, drift monitor, and brief."""
+    col_form, col_results = st.columns([1, 1.25], gap="large")
 
     with col_form:
         st.subheader("Market & Shock Inputs")
@@ -223,6 +242,21 @@ def render_live_scorer_tab(api_url: str, preset_name: str, model_info: dict | No
 
             submitted = st.form_submit_button("Run Prediction & Drift Check", type="primary", use_container_width=True)
 
+        if st.button("Generate AI Executive Risk Brief", use_container_width=True):
+            payload_for_brief = {
+                "asset_symbol": asset_symbol.strip() or "BTC-USD",
+                "close_lag_1": float(close_lag_1),
+                "rolling_volatility_24h": float(rolling_volatility_24h),
+                "momentum_rsi_14": float(momentum_rsi_14),
+                "volume_zscore": float(volume_zscore),
+                "extreme_gust_or_infra_flag": int(infra_flag),
+                "extreme_precip_or_supply_flag": int(supply_flag),
+            }
+            try:
+                st.session_state["last_brief"] = fetch_risk_brief(api_url, payload_for_brief)
+            except httpx.HTTPError as exc:
+                st.error(f"Brief generation failed: {exc}")
+
     payload = {
         "asset_symbol": asset_symbol.strip() or "BTC-USD",
         "close_lag_1": float(close_lag_1),
@@ -234,7 +268,7 @@ def render_live_scorer_tab(api_url: str, preset_name: str, model_info: dict | No
     }
 
     with col_results:
-        st.subheader("Live Risk & Drift Output")
+        st.subheader("Live Risk, Explainability & Drift Output")
         if submitted or preset_name != "Custom" or st.session_state.get("live_timestamp"):
             try:
                 prediction, drift = score_and_check_drift(api_url, payload)
@@ -249,10 +283,22 @@ def render_live_scorer_tab(api_url: str, preset_name: str, model_info: dict | No
                 m2.metric("Active Shock Flags", len(prediction["active_shock_flags"]))
                 m3.metric("Inference Latency", f"{prediction['inference_latency_ms']} ms")
 
+                low_ci, high_ci = prediction.get("price_interval_90", [None, None])
+                if low_ci is not None and high_ci is not None:
+                    st.caption(f"90% Conformal Price Interval: `${low_ci:,.2f}` – `${high_ci:,.2f}`")
+
                 if prediction["active_shock_flags"]:
                     st.warning("Active Shock Flags: " + ", ".join(prediction["active_shock_flags"]))
                 else:
                     st.info("No active physical/macro shock flags.")
+
+                contribs = prediction.get("feature_contributions", {})
+                if contribs:
+                    st.markdown("**Per-Prediction TreeSHAP Drivers (Return % Impact)**")
+                    shap_df = pd.DataFrame(
+                        [{"Feature": k, "Contribution (%)": v} for k, v in contribs.items()]
+                    ).set_index("Feature")
+                    st.bar_chart(shap_df, height=180)
 
                 st.divider()
                 st.subheader("Feature Drift Monitor (`z > 3.0`)")
@@ -271,7 +317,15 @@ def render_live_scorer_tab(api_url: str, preset_name: str, model_info: dict | No
 
                 if z_rows:
                     z_df = pd.DataFrame(z_rows).set_index("Feature")
-                    st.bar_chart(z_df, height=180)
+                    st.bar_chart(z_df, height=160)
+
+                if st.session_state.get("last_brief"):
+                    brief = st.session_state["last_brief"]
+                    st.divider()
+                    st.subheader(f"Executive Risk Brief (`{brief['mode']}`)")
+                    st.markdown(f"**{brief['headline']}**")
+                    st.write(brief["summary"])
+                    st.info(f"**Recommended Action:** {brief['recommended_action']}")
 
                 with st.expander("Raw API Responses"):
                     st.json({"predict": prediction, "drift_check": drift})
@@ -330,17 +384,29 @@ def render_batch_tab(api_url: str) -> None:
 
 
 def render_diagnostics_tab(model_info: dict | None) -> None:
-    """Render Tab 3: walk-forward TimeSeriesSplit metrics, feature importances, and drift baseline."""
+    """Render Tab 3: walk-forward benchmarks, TimeSeriesSplit metrics, feature importances, and drift baseline."""
     st.subheader("Model & Walk-Forward Validation Diagnostics (`/model-info`)")
     if not model_info:
         st.warning("Connect to the FastAPI backend to view model diagnostics.")
         return
 
-    c1, c2, c3, c4 = st.columns(4)
+    c1, c2, c3, c4, c5 = st.columns(5)
     c1.metric("Model Version", model_info.get("model_version", "N/A"))
     c2.metric("Data Source", str(model_info.get("data_source") or "N/A"))
     c3.metric("Training Rows", str(model_info.get("num_rows") or "N/A"))
     c4.metric("Mean CV RMSE", str(model_info.get("cv_mean_rmse") or "N/A"))
+    dir_acc = model_info.get("directional_accuracy_pct")
+    c5.metric("Directional Acc.", f"{dir_acc}%" if dir_acc is not None else "N/A")
+
+    benchmarks = model_info.get("baseline_comparison", {})
+    if benchmarks:
+        st.markdown("**Walk-Forward Baseline Benchmark (XGBoost vs Ridge vs Zero-Return)**")
+        bench_df = pd.DataFrame.from_dict(benchmarks, orient="index")
+        b1, b2 = st.columns([1.2, 1], gap="large")
+        with b1:
+            st.bar_chart(bench_df[["cv_rmse", "cv_mae"]], height=200)
+        with b2:
+            st.dataframe(bench_df, use_container_width=True)
 
     col_folds, col_imp = st.columns(2, gap="large")
     with col_folds:
@@ -350,19 +416,15 @@ def render_diagnostics_tab(model_info: dict | None) -> None:
             fold_df = pd.DataFrame(folds).set_index("fold")
             st.bar_chart(fold_df[["val_rmse", "val_mae"]], height=240)
             st.dataframe(fold_df, use_container_width=True)
-        else:
-            st.info("Retrain with `python -m ml_pipeline.train` to populate per-fold CV metrics.")
 
     with col_imp:
-        st.markdown("**XGBoost Feature Importances**")
+        st.markdown("**Global XGBoost Feature Importances**")
         imps = model_info.get("feature_importances", {})
         if imps:
             imp_df = pd.DataFrame(
                 [{"feature": k, "importance": v} for k, v in imps.items()]
             ).set_index("feature")
             st.bar_chart(imp_df, height=240)
-        else:
-            st.info("Retrain with `python -m ml_pipeline.train` to populate feature importances.")
 
     st.markdown("**Saved Training Drift Baseline (`drift_baseline.json`)**")
     stats = model_info.get("feature_stats", {})
@@ -371,12 +433,45 @@ def render_diagnostics_tab(model_info: dict | None) -> None:
         st.dataframe(stats_df, use_container_width=True)
 
 
+def render_monitoring_tab(api_url: str) -> None:
+    """Render Tab 4: live SQLite audit log & serving observability metrics."""
+    st.subheader("Live Inference Monitoring & SQLite Audit Log (`/metrics`, `/history`)")
+    if st.button("Refresh Monitoring Data"):
+        st.rerun()
+
+    try:
+        metrics, history = fetch_monitoring_data(api_url)
+    except httpx.HTTPError as exc:
+        st.warning(f"Monitoring endpoints unavailable: {exc}")
+        return
+
+    counts = metrics.get("regime_counts", {})
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Total Logged Predictions", metrics.get("total_predictions", 0))
+    m2.metric("Avg Latency", f"{metrics.get('avg_latency_ms', 0.0)} ms")
+    m3.metric("Drift Alerts Logged", metrics.get("drift_alerts_count", 0))
+    m4.metric("CRITICAL Events", counts.get("CRITICAL", 0))
+
+    if counts:
+        reg_df = pd.DataFrame([{"Regime": k, "Count": v} for k, v in counts.items()]).set_index("Regime")
+        st.bar_chart(reg_df, height=180)
+
+    if history:
+        st.markdown("**Recent Inference Audit Trail**")
+        st.dataframe(pd.DataFrame(history), use_container_width=True)
+    else:
+        st.info("No predictions logged yet. Run a prediction in the first tab to populate the audit log.")
+
+
 def main() -> None:
     st.set_page_config(page_title="RiskPulse Engine", page_icon="⚡", layout="wide")
     init_input_state()
 
     st.title("RiskPulse Engine")
-    st.caption("Walk-forward XGBoost forecasting fused with binary WHI shock regimes and live z-score drift monitoring.")
+    st.caption(
+        "Walk-forward XGBoost forecasting with TreeSHAP attribution, binary WHI shock regimes, "
+        "conformal 90% intervals, and live drift monitoring."
+    )
 
     with st.sidebar:
         st.header("API Connection")
@@ -385,7 +480,7 @@ def main() -> None:
 
         if err:
             st.error(f"API unreachable at `{api_url}`")
-            st.caption("Start locally: `.venv/bin/uvicorn api.main:app --reload` or `docker compose up`")
+            st.caption("Start locally: `./demo.sh` or `.venv/bin/uvicorn api.main:app --reload`")
         else:
             st.success(f"Connected ({health.get('model_version', 'unknown')})")
             st.write(f"**Model loaded:** `{health.get('model_loaded')}`")
@@ -400,8 +495,13 @@ def main() -> None:
         if st.button("Apply Preset", use_container_width=True) and PRESETS[preset_name] is not None:
             apply_inputs_to_state(PRESETS[preset_name], timestamp=None)
 
-    tab_live, tab_batch, tab_diag = st.tabs(
-        ["Live Risk & Drift Scorer", "Batch Portfolio Scoring", "Model Diagnostics"]
+    tab_live, tab_batch, tab_diag, tab_mon = st.tabs(
+        [
+            "Live Risk, SHAP & Drift",
+            "Batch Portfolio Scoring",
+            "Model & Benchmark Diagnostics",
+            "Monitoring & Audit Log",
+        ]
     )
     with tab_live:
         render_live_scorer_tab(api_url, preset_name, model_info)
@@ -409,6 +509,8 @@ def main() -> None:
         render_batch_tab(api_url)
     with tab_diag:
         render_diagnostics_tab(model_info)
+    with tab_mon:
+        render_monitoring_tab(api_url)
 
 
 if __name__ == "__main__":

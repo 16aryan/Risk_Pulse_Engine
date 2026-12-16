@@ -1,6 +1,12 @@
+import numpy as np
 import pandas as pd
 from data_engineering.fetch_real_data import compute_rsi
-from ml_pipeline.train import FEATURE_COLS, generate_training_data, load_training_data
+from ml_pipeline.train import (
+    FEATURE_COLS,
+    compute_directional_accuracy,
+    generate_training_data,
+    load_training_data,
+)
 
 
 def test_compute_rsi_bounds():
@@ -26,3 +32,9 @@ def test_load_training_data_fallback(tmp_path, monkeypatch):
     df, source = load_training_data(n_rows=80, seed=1)
     assert source == "synthetic"
     assert len(df) == 80
+
+
+def test_compute_directional_accuracy():
+    y_true = np.array([0.01, -0.02, 0.03, -0.01])
+    y_pred = np.array([0.005, -0.01, -0.002, -0.03])
+    assert compute_directional_accuracy(y_true, y_pred) == 75.0

@@ -17,8 +17,9 @@ htmlcov/
 .agents/
 .claude/
 
-# Locally fetched datasets
+# Locally fetched datasets & runtime audit logs
 data/
+artifacts/*.db
 
 # Optional: uncomment to exclude trained binary artifacts from Git
 # artifacts/*.joblib

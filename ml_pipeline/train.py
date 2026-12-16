@@ -3,6 +3,7 @@ from pathlib import Path
 import joblib
 import numpy as np
 import pandas as pd
+from sklearn.linear_model import Ridge
 from sklearn.metrics import mean_absolute_error, mean_squared_error
 from sklearn.model_selection import TimeSeriesSplit
 from xgboost import XGBRegressor
@@ -63,6 +64,13 @@ def load_training_data(n_rows: int = 3000, seed: int = 42) -> tuple[pd.DataFrame
     return generate_training_data(n_rows=n_rows, seed=seed), "synthetic"
 
 
+def compute_directional_accuracy(y_true: np.ndarray, y_pred: np.ndarray) -> float:
+    """Percentage of predictions matching the actual return direction."""
+    if len(y_true) == 0:
+        return 0.0
+    return float(np.mean(np.sign(y_true) == np.sign(y_pred)) * 100.0)
+
+
 def train_and_evaluate() -> None:
     ARTIFACTS_DIR.mkdir(exist_ok=True)
     df, data_source = load_training_data()
@@ -73,7 +81,10 @@ def train_and_evaluate() -> None:
 
     # Chronological expanding-window validation (zero future leakage)
     tscv = TimeSeriesSplit(n_splits=5)
-    fold_rmses, fold_maes, fold_metrics = [], [], []
+    fold_rmses, fold_maes, fold_dir_accs, fold_metrics = [], [], [], []
+    ridge_rmses, ridge_maes = [], []
+    zero_rmses, zero_maes = [], []
+    oof_residuals: list[np.ndarray] = []
 
     model = XGBRegressor(
         n_estimators=250,
@@ -85,36 +96,78 @@ def train_and_evaluate() -> None:
         reg_lambda=1.5,
         random_state=42,
     )
+    ridge_baseline = Ridge(alpha=1.0)
 
     for fold, (train_idx, val_idx) in enumerate(tscv.split(X), start=1):
         X_train, X_val = X.iloc[train_idx], X.iloc[val_idx]
         y_train, y_val = y.iloc[train_idx], y.iloc[val_idx]
+        y_val_arr = y_val.to_numpy()
 
         model.fit(X_train, y_train)
         preds = model.predict(X_val)
 
-        rmse = float(np.sqrt(mean_squared_error(y_val, preds)))
-        mae = float(mean_absolute_error(y_val, preds))
+        ridge_baseline.fit(X_train, y_train)
+        ridge_preds = ridge_baseline.predict(X_val)
+        zero_preds = np.zeros_like(y_val_arr)
+
+        rmse = float(np.sqrt(mean_squared_error(y_val_arr, preds)))
+        mae = float(mean_absolute_error(y_val_arr, preds))
+        dir_acc = compute_directional_accuracy(y_val_arr, preds)
+
         fold_rmses.append(rmse)
         fold_maes.append(mae)
-        fold_metrics.append({"fold": fold, "val_rmse": round(rmse, 6), "val_mae": round(mae, 6)})
-        print(f"Fold {fold} | Val RMSE: {rmse:.6f} | Val MAE: {mae:.6f}")
+        fold_dir_accs.append(dir_acc)
+        oof_residuals.append(y_val_arr - preds)
+
+        ridge_rmses.append(float(np.sqrt(mean_squared_error(y_val_arr, ridge_preds))))
+        ridge_maes.append(float(mean_absolute_error(y_val_arr, ridge_preds)))
+        zero_rmses.append(float(np.sqrt(mean_squared_error(y_val_arr, zero_preds))))
+        zero_maes.append(float(mean_absolute_error(y_val_arr, zero_preds)))
+
+        fold_metrics.append(
+            {
+                "fold": fold,
+                "val_rmse": round(rmse, 6),
+                "val_mae": round(mae, 6),
+                "directional_accuracy_pct": round(dir_acc, 2),
+            }
+        )
+        print(f"Fold {fold} | Val RMSE: {rmse:.6f} | Val MAE: {mae:.6f} | Dir Acc: {dir_acc:.1f}%")
+
+    # Conformal 90% residual quantiles from out-of-fold validation errors
+    all_residuals = np.concatenate(oof_residuals)
+    interval_quantiles = {
+        "q05": round(float(np.quantile(all_residuals, 0.05)), 6),
+        "q95": round(float(np.quantile(all_residuals, 0.95)), 6),
+    }
 
     # Fit final production model on full ordered dataset
     model.fit(X, y)
-    joblib.dump({"model": model, "features": FEATURE_COLS}, ARTIFACTS_DIR / "xgb_risk_model.joblib")
+    joblib.dump(
+        {"model": model, "features": FEATURE_COLS, "interval_quantiles": interval_quantiles},
+        ARTIFACTS_DIR / "xgb_risk_model.joblib",
+    )
 
     importances = {
         feat: round(float(imp), 4)
         for feat, imp in zip(FEATURE_COLS, model.feature_importances_)
     }
 
-    # Save training baseline statistics and CV metrics for drift detection & diagnostics
+    baseline_comparison = {
+        "xgboost": {"cv_rmse": round(float(np.mean(fold_rmses)), 6), "cv_mae": round(float(np.mean(fold_maes)), 6)},
+        "ridge": {"cv_rmse": round(float(np.mean(ridge_rmses)), 6), "cv_mae": round(float(np.mean(ridge_maes)), 6)},
+        "zero_return": {"cv_rmse": round(float(np.mean(zero_rmses)), 6), "cv_mae": round(float(np.mean(zero_maes)), 6)},
+    }
+
+    # Save training baseline statistics, benchmarks, and CV metrics
     baseline = {
         "data_source": data_source,
         "num_rows": int(len(df)),
-        "cv_mean_rmse": round(float(np.mean(fold_rmses)), 6),
-        "cv_mean_mae": round(float(np.mean(fold_maes)), 6),
+        "cv_mean_rmse": baseline_comparison["xgboost"]["cv_rmse"],
+        "cv_mean_mae": baseline_comparison["xgboost"]["cv_mae"],
+        "directional_accuracy_pct": round(float(np.mean(fold_dir_accs)), 2),
+        "interval_quantiles": interval_quantiles,
+        "baseline_comparison": baseline_comparison,
         "fold_metrics": fold_metrics,
         "feature_importances": importances,
         "feature_stats": {
@@ -125,7 +178,10 @@ def train_and_evaluate() -> None:
     with open(ARTIFACTS_DIR / "drift_baseline.json", "w") as f:
         json.dump(baseline, f, indent=2)
 
-    print(f"\nSaved model & drift baseline ({data_source}). Mean CV RMSE: {baseline['cv_mean_rmse']}")
+    print(
+        f"\nSaved model & drift baseline ({data_source}). "
+        f"Mean CV RMSE: {baseline['cv_mean_rmse']} | Dir Acc: {baseline['directional_accuracy_pct']}%"
+    )
 
 
 if __name__ == "__main__":
