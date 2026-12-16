@@ -52,9 +52,9 @@ flowchart LR
   - `volume_zscore` (`float`)
   - `extreme_gust_or_infra_flag` (`0` or `1`)
   - `extreme_precip_or_supply_flag` (`0` or `1`)
-- Evaluates with **5-fold expanding-window `TimeSeriesSplit`** (zero future data leakage) against **Ridge** and **Zero-Return** baselines, computes **Directional Accuracy (`51.3%`)** and **90% conformal residual quantiles** (`q05: -0.010236`, `q95: +0.009114`), then fits the final model and exports:
+- Evaluates with **5-fold expanding-window `TimeSeriesSplit`** (zero future data leakage) against **Ridge** and **Zero-Return** baselines, computes **Directional Accuracy (`51.3%`)**, **90% conformal residual quantiles** (`q05: -0.010236`, `q95: +0.009114`), and an **Out-of-Fold Strategy Backtest** (**Buy-and-Hold** `-46.28%` return / `-53.91%` max drawdown vs. **RiskPulse Regime-Gated** `-28.29%` return / `-31.85%` max drawdown), then exports:
   - `artifacts/xgb_risk_model.joblib`
-  - `artifacts/drift_baseline.json` (trained on **6,486 real hourly rows** across `BTC-USD`, `ETH-USD`, `SOL-USD`: `cv_mean_rmse: 0.006676` vs Ridge `0.006683`, `cv_mean_mae: 0.004271`, per-fold CV metrics, XGBoost feature importances, and per-feature `mean` / `std`).
+  - `artifacts/drift_baseline.json` (trained on **6,486 real hourly rows** across `BTC-USD`, `ETH-USD`, `SOL-USD`: `cv_mean_rmse: 0.006676` vs Ridge `0.006683`, `cv_mean_mae: 0.004271`, 10-bin PSI histogram stats, and KS reference samples).
 
 ### 2. Shock Regime Detection (`api/main.py`)
 Even when a point return forecast looks moderate, combining continuous volatility with discrete WHI-style shock flags escalates the risk state via `classify_risk_regime()`:
@@ -65,18 +65,20 @@ Even when a point return forecast looks moderate, combining continuous volatilit
 ### 3. Production API, Drift Monitoring & Streamlit UI (`api/`, `dashboard/`)
 - **FastAPI (`api/main.py`, `api/schemas.py`, `api/storage.py`)** validates payloads with Pydantic and serves:
   - `GET /` — redirects to interactive Swagger UI (`/docs`)
-  - `GET /health` — service status, `model_loaded`, `model_version` (`xgb-whi-v1.3`)
-  - `GET /model-info` — active features, `TimeSeriesSplit` CV metrics, baseline comparison (`XGBoost` vs `Ridge` vs `Zero-Return`), directional accuracy, conformal quantiles, and drift baseline stats
+  - `GET /health` — service status, `model_loaded`, `model_version` (`xgb-whi-v1.4`)
+  - `GET /model-info` — active features, `TimeSeriesSplit` CV metrics, baseline comparison (`XGBoost` vs `Ridge` vs `Zero-Return`), directional accuracy, conformal quantiles, out-of-fold backtest curve/metrics, and drift baseline stats
   - `POST /predict` — predicted next price, expected return %, **90% conformal price interval**, **per-prediction TreeSHAP contributions**, risk regime, active shock flags, inference latency (`ms`), and automatic SQLite audit logging
   - `POST /batch-score` — scores a list of `MarketFeatureInput` records (rejects empty lists with HTTP `400`)
   - `POST /drift-check` — computes $|x - \mu| / \sigma$ against `drift_baseline.json` for `rolling_volatility_24h`, `momentum_rsi_14`, and `volume_zscore`, flagging drift when any z-score exceeds `3.0`
+  - `POST /batch-drift` — computes **Population Stability Index (PSI)** and **2-sample Kolmogorov–Smirnov (KS)** tests over a batch (`>= 5` rows), flagging distribution shift when `PSI >= 0.25` or `KS p < 0.01`
   - `POST /risk-brief` — executive risk memo combining prediction, 90% interval, top TreeSHAP driver, shock flags, and drift status (uses OpenAI if `OPENAI_API_KEY` is set, with deterministic template fallback offline)
+  - `POST /simulate-scenario` — natural-language **"What-If" stress simulator** that converts text scenarios (e.g., *"ETH-USD volatility spikes to 0.06, RSI drops to 22, supply shock"*) into perturbed inputs and compares Baseline vs. Stressed forecasts and regimes
   - `GET /history` & `GET /metrics` — recent SQLite prediction audit trail and live serving metrics (total predictions, average latency, drift alert count, regime distribution)
   *(If `artifacts/xgb_risk_model.joblib` is missing at startup, `score_single_record()` gracefully falls back to a deterministic momentum/volatility formula.)*
 - **Streamlit Dashboard (`dashboard/app.py`)** provides a 4-tab interview-ready demo UI:
-  1. **Live Risk, SHAP & Drift**: 1-click **Fetch Live Market & Weather Snapshot** (`BTC-USD`, `ETH-USD`, `SOL-USD`), scenario presets, risk regime banners, 90% price interval, **TreeSHAP driver bar chart**, z-score drift chart, and **Generate AI Executive Risk Brief**.
-  2. **Batch Portfolio Scoring**: Built-in multi-asset portfolio scoring or CSV upload via `POST /batch-score` with downloadable scored results.
-  3. **Model & Benchmark Diagnostics**: XGBoost vs Ridge vs Zero-Return benchmark, directional accuracy, 5-fold `TimeSeriesSplit` CV chart, global feature importances, and drift baseline table from `GET /model-info`.
+  1. **Live Risk, SHAP & What-If**: 1-click **Fetch Live Market & Shock Snapshot** (`BTC-USD`, `ETH-USD`, `SOL-USD`) with selectable **Physical / WHI (Open-Meteo)** or **Macro Stress (`^VIX` & Volume)** shock source, scenario presets, 90% price interval, **TreeSHAP driver chart**, z-score drift chart, **Executive Risk Brief**, and **What-If Stress Simulator**.
+  2. **Batch Scoring & PSI/KS Drift**: Multi-asset portfolio scoring or CSV upload via `POST /batch-score` plus `POST /batch-drift` (PSI & KS-test table) with downloadable results.
+  3. **Model, Benchmark & Backtest**: Out-of-fold **Buy-and-Hold vs. RiskPulse Regime-Gated** equity curve & drawdown comparison, XGBoost vs Ridge vs Zero-Return benchmark, directional accuracy, 5-fold CV chart, global feature importances, and drift baseline table.
   4. **Monitoring & Audit Log**: Live SQLite metrics, regime distribution chart, and recent prediction audit trail from `GET /metrics` and `GET /history`.
 
 ---

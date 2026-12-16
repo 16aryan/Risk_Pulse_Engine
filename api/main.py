@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import re
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -8,17 +9,23 @@ from typing import Any, Dict, List
 
 import httpx
 import joblib
+import numpy as np
 import pandas as pd
 import xgboost as xgb
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import RedirectResponse
+from scipy.stats import ks_2samp
 
 from api.schemas import (
+    BatchDriftResponse,
     DriftResponse,
+    FeatureBatchDrift,
     HealthResponse,
     MarketFeatureInput,
     RiskBriefResponse,
     RiskPredictionResponse,
+    ScenarioSimulationRequest,
+    ScenarioSimulationResponse,
 )
 from api.storage import compute_monitoring_metrics, fetch_recent_predictions, init_db, log_prediction
 
@@ -79,8 +86,11 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="RiskPulse Engine API",
-    description="Real-time market forecasting fused with binary shock regime detection, TreeSHAP attribution, and drift monitoring.",
-    version="1.3.0",
+    description=(
+        "Real-time market forecasting fused with binary shock regime detection, "
+        "TreeSHAP attribution, PSI/KS distribution drift, and AI scenario simulation."
+    ),
+    version="1.4.0",
     lifespan=lifespan,
 )
 
@@ -104,6 +114,53 @@ def compute_drift(payload: MarketFeatureInput) -> DriftResponse:
             if z_score > 3.0:
                 alerts[feat] = round(float(z_score), 2)
     return DriftResponse(drift_detected=len(alerts) > 0, anomalous_zscores=alerts)
+
+
+def compute_batch_drift(payloads: List[MarketFeatureInput]) -> BatchDriftResponse:
+    """Compute PSI and 2-sample KS-test across a batch of inputs vs training distribution."""
+    stats = state.get("drift_baseline", {}).get("feature_stats", {})
+    feature_results: Dict[str, FeatureBatchDrift] = {}
+    any_drift = False
+
+    for feat in ["rolling_volatility_24h", "momentum_rsi_14", "volume_zscore"]:
+        batch_vals = np.array([float(getattr(item, feat)) for item in payloads], dtype=float)
+        feat_meta = stats.get(feat, {})
+
+        # Population Stability Index (PSI)
+        psi_val = 0.0
+        edges = feat_meta.get("bin_edges")
+        expected_probs = feat_meta.get("bin_probs")
+        if edges and expected_probs and len(edges) >= 3:
+            extended = [-np.inf] + list(edges[1:-1]) + [np.inf]
+            counts, _ = np.histogram(batch_vals, bins=extended)
+            actual_probs = np.clip(counts / max(1, len(batch_vals)), 1e-4, None)
+            actual_probs = actual_probs / actual_probs.sum()
+            exp_arr = np.clip(np.array(expected_probs, dtype=float), 1e-4, None)
+            exp_arr = exp_arr / exp_arr.sum()
+            psi_val = float(np.sum((actual_probs - exp_arr) * np.log(actual_probs / exp_arr)))
+
+        # Two-sample Kolmogorov-Smirnov test
+        ref_sample = feat_meta.get("reference_sample")
+        if ref_sample:
+            ks_res = ks_2samp(np.array(ref_sample, dtype=float), batch_vals)
+            ks_stat, ks_p = float(ks_res.statistic), float(ks_res.pvalue)
+        else:
+            ks_stat, ks_p = 0.0, 1.0
+
+        feat_drift = psi_val >= 0.25 or ks_p < 0.01
+        any_drift = any_drift or feat_drift
+        feature_results[feat] = FeatureBatchDrift(
+            psi=round(psi_val, 4),
+            ks_statistic=round(ks_stat, 4),
+            ks_pvalue=round(ks_p, 6),
+            drift_detected=feat_drift,
+        )
+
+    return BatchDriftResponse(
+        sample_size=len(payloads),
+        drift_detected=any_drift,
+        features=feature_results,
+    )
 
 
 def compute_feature_contributions(
@@ -256,6 +313,94 @@ def build_risk_brief(prediction: RiskPredictionResponse, drift: DriftResponse) -
     )
 
 
+def parse_scenario_to_payload(
+    scenario_text: str, baseline: MarketFeatureInput
+) -> tuple[MarketFeatureInput, Dict[str, Any], str]:
+    """Parse natural-language stress instructions into a MarketFeatureInput override."""
+    openai_key = os.getenv("OPENAI_API_KEY")
+    if openai_key:
+        try:
+            res = httpx.post(
+                "https://api.openai.com/v1/chat/completions",
+                headers={"Authorization": f"Bearer {openai_key}"},
+                json={
+                    "model": os.getenv("OPENAI_MODEL", "gpt-4o-mini"),
+                    "messages": [
+                        {
+                            "role": "system",
+                            "content": (
+                                "Extract any overrides from the scenario into JSON with optional keys: "
+                                "asset_symbol, close_lag_1, rolling_volatility_24h, momentum_rsi_14, "
+                                "volume_zscore, extreme_gust_or_infra_flag (0/1), extreme_precip_or_supply_flag (0/1)."
+                            ),
+                        },
+                        {"role": "user", "content": f"Baseline: {baseline.model_dump_json()} | Scenario: {scenario_text}"},
+                    ],
+                    "response_format": {"type": "json_object"},
+                },
+                timeout=8.0,
+            )
+            res.raise_for_status()
+            overrides = json.loads(res.json()["choices"][0]["message"]["content"])
+            merged = {**baseline.model_dump(), **overrides}
+            stressed = MarketFeatureInput(**merged)
+            return stressed, overrides, "openai_llm"
+        except Exception as exc:
+            logger.warning("OpenAI scenario parse failed (%s); using deterministic parser.", exc)
+
+    text = scenario_text.lower()
+    data = baseline.model_dump()
+    changes: Dict[str, Any] = {}
+
+    for sym in ("BTC-USD", "ETH-USD", "SOL-USD"):
+        if sym.lower() in text or sym.split("-")[0].lower() in re.findall(r"[a-z]+", text):
+            data["asset_symbol"] = sym
+            changes["asset_symbol"] = sym
+            break
+
+    vol_match = re.search(r"vol(?:atility)?[^0-9.-]*([0-9]*\.?[0-9]+)", text)
+    if vol_match:
+        val = float(vol_match.group(1))
+        if "x" in text[vol_match.end() : vol_match.end() + 2]:
+            val = min(0.5, data["rolling_volatility_24h"] * val)
+        data["rolling_volatility_24h"] = max(0.0, val)
+        changes["rolling_volatility_24h"] = round(data["rolling_volatility_24h"], 4)
+    elif any(k in text for k in ("crash", "panic", "extreme volatility", "vol spike")):
+        data["rolling_volatility_24h"] = max(data["rolling_volatility_24h"], 0.06)
+        changes["rolling_volatility_24h"] = 0.06
+
+    rsi_match = re.search(r"rsi[^0-9.-]*([0-9]*\.?[0-9]+)", text)
+    if rsi_match:
+        data["momentum_rsi_14"] = min(100.0, max(0.0, float(rsi_match.group(1))))
+        changes["momentum_rsi_14"] = data["momentum_rsi_14"]
+    elif any(k in text for k in ("selloff", "crash", "oversold")):
+        data["momentum_rsi_14"] = 22.0
+        changes["momentum_rsi_14"] = 22.0
+
+    volz_match = re.search(r"volume[^0-9+-]*([+-]?[0-9]*\.?[0-9]+)", text)
+    if volz_match:
+        data["volume_zscore"] = float(volz_match.group(1))
+        changes["volume_zscore"] = data["volume_zscore"]
+    elif any(k in text for k in ("volume spike", "surge")):
+        data["volume_zscore"] = 3.5
+        changes["volume_zscore"] = 3.5
+
+    if any(k in text for k in ("both shock", "dual shock")):
+        data["extreme_gust_or_infra_flag"] = 1
+        data["extreme_precip_or_supply_flag"] = 1
+        changes["extreme_gust_or_infra_flag"] = 1
+        changes["extreme_precip_or_supply_flag"] = 1
+    else:
+        if any(k in text for k in ("infra", "outage", "gust", "wind", "grid")):
+            data["extreme_gust_or_infra_flag"] = 1
+            changes["extreme_gust_or_infra_flag"] = 1
+        if any(k in text for k in ("supply", "precip", "rain", "macro shock", "liquidity")):
+            data["extreme_precip_or_supply_flag"] = 1
+            changes["extreme_precip_or_supply_flag"] = 1
+
+    return MarketFeatureInput(**data), changes, "deterministic_parser"
+
+
 @app.get("/", include_in_schema=False)
 def root():
     return RedirectResponse(url="/docs")
@@ -266,16 +411,16 @@ def health_check():
     return HealthResponse(
         status="ok",
         model_loaded=bool(state.get("model_loaded")),
-        model_version="xgb-whi-v1.3",
+        model_version="xgb-whi-v1.4",
     )
 
 
 @app.get("/model-info")
 def model_info():
-    """Exposes training cross-validation metrics, benchmarks, and baseline metadata."""
+    """Exposes training cross-validation metrics, benchmarks, backtest, and baseline metadata."""
     baseline = state.get("drift_baseline", {})
     return {
-        "model_version": "xgb-whi-v1.3",
+        "model_version": "xgb-whi-v1.4",
         "model_loaded": bool(state.get("model_loaded")),
         "features": state.get("features", DEFAULT_FEATURES),
         "data_source": baseline.get("data_source"),
@@ -285,6 +430,8 @@ def model_info():
         "directional_accuracy_pct": baseline.get("directional_accuracy_pct"),
         "interval_quantiles": state.get("interval_quantiles", DEFAULT_QUANTILES),
         "baseline_comparison": baseline.get("baseline_comparison", {}),
+        "backtest_summary": baseline.get("backtest_summary", {}),
+        "backtest_curve": baseline.get("backtest_curve", []),
         "fold_metrics": baseline.get("fold_metrics", []),
         "feature_importances": baseline.get("feature_importances", {}),
         "feature_stats": baseline.get("feature_stats", {}),
@@ -321,12 +468,43 @@ def drift_check(payload: MarketFeatureInput):
     return compute_drift(payload)
 
 
+@app.post("/batch-drift", response_model=BatchDriftResponse)
+def batch_drift(payloads: List[MarketFeatureInput]):
+    """Compute PSI and Kolmogorov-Smirnov distribution drift across a batch of inputs."""
+    if len(payloads) < 5:
+        raise HTTPException(status_code=400, detail="Provide at least 5 records for distribution drift testing.")
+    return compute_batch_drift(payloads)
+
+
 @app.post("/risk-brief", response_model=RiskBriefResponse)
 def risk_brief(payload: MarketFeatureInput):
     """Return prediction, drift status, and an executive risk memo."""
     prediction = score_single_record(payload)
     drift = compute_drift(payload)
     return build_risk_brief(prediction, drift)
+
+
+@app.post("/simulate-scenario", response_model=ScenarioSimulationResponse)
+def simulate_scenario(req: ScenarioSimulationRequest):
+    """Translate a natural-language stress scenario into feature overrides and compare baseline vs stressed risk."""
+    stressed_input, changes, mode = parse_scenario_to_payload(req.scenario_text, req.baseline)
+    base_pred = score_single_record(req.baseline)
+    stressed_pred = score_single_record(stressed_input)
+    stressed_drift = compute_drift(stressed_input)
+    price_delta_pct = round(
+        ((stressed_pred.predicted_next_price - base_pred.predicted_next_price) / base_pred.predicted_next_price) * 100.0,
+        4,
+    )
+    return ScenarioSimulationResponse(
+        mode=mode,
+        interpreted_changes=changes,
+        stressed_input=stressed_input,
+        baseline_prediction=base_pred,
+        stressed_prediction=stressed_pred,
+        stressed_drift=stressed_drift,
+        regime_changed=base_pred.risk_regime != stressed_pred.risk_regime,
+        price_delta_pct=price_delta_pct,
+    )
 
 
 @app.get("/history")

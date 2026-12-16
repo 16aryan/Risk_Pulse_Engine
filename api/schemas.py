@@ -1,4 +1,4 @@
-from typing import Dict, List, Literal
+from typing import Any, Dict, List, Literal
 from pydantic import BaseModel, Field
 
 
@@ -35,6 +35,19 @@ class DriftResponse(BaseModel):
     anomalous_zscores: Dict[str, float]
 
 
+class FeatureBatchDrift(BaseModel):
+    psi: float
+    ks_statistic: float
+    ks_pvalue: float
+    drift_detected: bool
+
+
+class BatchDriftResponse(BaseModel):
+    sample_size: int
+    drift_detected: bool
+    features: Dict[str, FeatureBatchDrift]
+
+
 class RiskBriefResponse(BaseModel):
     mode: str
     headline: str
@@ -42,3 +55,23 @@ class RiskBriefResponse(BaseModel):
     recommended_action: str
     prediction: RiskPredictionResponse
     drift: DriftResponse
+
+
+class ScenarioSimulationRequest(BaseModel):
+    scenario_text: str = Field(
+        ...,
+        min_length=3,
+        json_schema_extra={"example": "ETH-USD volatility spikes to 0.06, RSI drops to 22, volume +4 sigma, supply shock"},
+    )
+    baseline: MarketFeatureInput
+
+
+class ScenarioSimulationResponse(BaseModel):
+    mode: str
+    interpreted_changes: Dict[str, Any]
+    stressed_input: MarketFeatureInput
+    baseline_prediction: RiskPredictionResponse
+    stressed_prediction: RiskPredictionResponse
+    stressed_drift: DriftResponse
+    regime_changed: bool
+    price_delta_pct: float

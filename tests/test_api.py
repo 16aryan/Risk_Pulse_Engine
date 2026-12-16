@@ -120,3 +120,49 @@ def test_risk_brief_and_monitoring_endpoints(client):
     metrics = metrics_res.json()
     assert metrics["total_predictions"] >= 3
     assert "regime_counts" in metrics
+
+
+def test_batch_drift_and_scenario_simulation(client):
+    too_small = client.post("/batch-drift", json=[{"asset_symbol": "BTC-USD", "close_lag_1": 90000.0, "rolling_volatility_24h": 0.01, "momentum_rsi_14": 50.0, "volume_zscore": 0.0}])
+    assert too_small.status_code == 400
+
+    shifted_batch = [
+        {
+            "asset_symbol": "ETH-USD",
+            "close_lag_1": 3400.0,
+            "rolling_volatility_24h": 0.09 + i * 0.01,
+            "momentum_rsi_14": 15.0 + i,
+            "volume_zscore": 4.5 + i * 0.2,
+            "extreme_gust_or_infra_flag": 1,
+            "extreme_precip_or_supply_flag": 0,
+        }
+        for i in range(6)
+    ]
+    bdrift_res = client.post("/batch-drift", json=shifted_batch)
+    assert bdrift_res.status_code == 200
+    bdrift = bdrift_res.json()
+    assert bdrift["sample_size"] == 6
+    assert bdrift["drift_detected"] is True
+    assert bdrift["features"]["rolling_volatility_24h"]["psi"] >= 0.25
+
+    sim_res = client.post(
+        "/simulate-scenario",
+        json={
+            "scenario_text": "ETH-USD volatility spikes to 0.07, RSI drops to 20, and supply shock triggers",
+            "baseline": {
+                "asset_symbol": "BTC-USD",
+                "close_lag_1": 94250.0,
+                "rolling_volatility_24h": 0.005,
+                "momentum_rsi_14": 54.0,
+                "volume_zscore": 0.2,
+                "extreme_gust_or_infra_flag": 0,
+                "extreme_precip_or_supply_flag": 0,
+            },
+        },
+    )
+    assert sim_res.status_code == 200
+    sim = sim_res.json()
+    assert sim["baseline_prediction"]["risk_regime"] == "LOW"
+    assert sim["stressed_prediction"]["risk_regime"] == "CRITICAL"
+    assert sim["regime_changed"] is True
+    assert sim["stressed_input"]["asset_symbol"] == "ETH-USD"

@@ -1,5 +1,5 @@
 from pathlib import Path
-from typing import Iterable, Tuple
+from typing import Iterable, Literal, Tuple
 import numpy as np
 import pandas as pd
 import requests
@@ -86,28 +86,62 @@ def fetch_weather_shocks(lat: float = -33.8688, lon: float = 151.2093, past_days
     return wdf[["timestamp", "extreme_gust_or_infra_flag", "extreme_precip_or_supply_flag"]]
 
 
-def fetch_latest_snapshot(ticker: str = "BTC-USD") -> dict:
-    """Fetch the most recent complete hourly market + weather shock feature vector for live scoring."""
-    market_df = fetch_market_data(ticker=ticker, period="5d", interval="1h")
-    weather_df = fetch_weather_shocks(past_days=3)
+def fetch_latest_vix(period: str = "1mo") -> float | None:
+    """Fetch the latest available CBOE Volatility Index (^VIX) close."""
+    try:
+        vix_df = yf.download("^VIX", period=period, interval="1d", progress=False)
+        if isinstance(vix_df.columns, pd.MultiIndex):
+            vix_df.columns = vix_df.columns.get_level_values(0)
+        if not vix_df.empty and "Close" in vix_df.columns:
+            return round(float(vix_df["Close"].dropna().iloc[-1]), 2)
+    except Exception:
+        return None
+    return None
 
-    # Use rows with valid rolling features (target_return may be NaN on the latest bar)
-    feature_cols = ["timestamp", "asset_symbol", "close", "rolling_volatility_24h", "momentum_rsi_14", "volume_zscore"]
+
+def fetch_latest_snapshot(
+    ticker: str = "BTC-USD",
+    shock_mode: Literal["whi", "macro"] = "whi",
+) -> dict:
+    """Fetch the latest hourly market features plus either WHI weather or macro stress shock flags."""
+    market_df = fetch_market_data(ticker=ticker, period="5d", interval="1h")
+    feature_cols = [
+        "timestamp",
+        "asset_symbol",
+        "close",
+        "rolling_volatility_24h",
+        "momentum_rsi_14",
+        "volume_zscore",
+    ]
     latest_market = market_df[feature_cols].dropna().reset_index(drop=True)
-    merged = pd.merge(latest_market, weather_df, on="timestamp", how="left").ffill().fillna(0)
-    if merged.empty:
+    if latest_market.empty:
         raise ValueError(f"Unable to assemble live feature snapshot for '{ticker}'.")
 
-    row = merged.iloc[-1]
+    vix_close = fetch_latest_vix()
+    if shock_mode == "macro":
+        row = latest_market.iloc[-1]
+        vol_val = float(row["rolling_volatility_24h"])
+        vol_z = float(row["volume_zscore"])
+        infra_flag = int((vix_close is not None and vix_close >= 25.0) or vol_val >= 0.025)
+        supply_flag = int(abs(vol_z) >= 2.5)
+    else:
+        weather_df = fetch_weather_shocks(past_days=3)
+        merged = pd.merge(latest_market, weather_df, on="timestamp", how="left").ffill().fillna(0)
+        row = merged.iloc[-1]
+        infra_flag = int(row["extreme_gust_or_infra_flag"])
+        supply_flag = int(row["extreme_precip_or_supply_flag"])
+
     return {
         "timestamp": str(row["timestamp"]),
+        "shock_mode": shock_mode,
+        "vix_close": vix_close,
         "asset_symbol": ticker,
         "close_lag_1": round(float(row["close"]), 2),
         "rolling_volatility_24h": round(float(row["rolling_volatility_24h"]), 4),
         "momentum_rsi_14": round(float(row["momentum_rsi_14"]), 2),
         "volume_zscore": round(float(row["volume_zscore"]), 2),
-        "extreme_gust_or_infra_flag": int(row["extreme_gust_or_infra_flag"]),
-        "extreme_precip_or_supply_flag": int(row["extreme_precip_or_supply_flag"]),
+        "extreme_gust_or_infra_flag": infra_flag,
+        "extreme_precip_or_supply_flag": supply_flag,
     }
 
 
